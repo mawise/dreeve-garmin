@@ -255,6 +255,7 @@ def sync_once(
     timeout: int,
     max_body: int,
     debug: bool,
+    download_accept: str,
 ) -> None:
     token = fetch_token(base_url, api_key, timeout, max_body, debug)
 
@@ -305,10 +306,11 @@ def sync_once(
             token,
             timeout,
             stage="download_activity",
-            accept="application/json, application/octet-stream, application/zip",
+            accept=download_accept,
             max_body=max_body,
             debug=debug,
         )
+
         files_written = extract_and_write_fit(activity_id, archive_bytes, watch_dir)
         imported.add(activity_id)
         new_count += files_written
@@ -334,6 +336,7 @@ def main() -> int:
     base_url = os.environ.get("GARMIN_API_BASE_URL", "https://personal.connectapi.garmin.com").rstrip("/")
     watch_dir = Path(os.environ.get("DREEVE_WATCH_DIR", "/var/www/watch"))
     state_path = Path(os.environ.get("STATE_FILE", "/data/imported_activities.json"))
+    download_accept = os.environ.get("ACTIVITY_DOWNLOAD_ACCEPT", "application/x-zip-compressed").strip()
     limit = env_int("ACTIVITY_LIMIT", 5)
     interval = env_int("SYNC_INTERVAL_SECONDS", 3600)
     timeout = env_int("HTTP_TIMEOUT_SECONDS", 30)
@@ -342,7 +345,7 @@ def main() -> int:
 
     while not STOP:
         try:
-            sync_once(base_url, api_key, watch_dir, state_path, limit, timeout, max_body, debug)
+            sync_once(base_url, api_key, watch_dir, state_path, limit, timeout, max_body, debug, download_accept)
         except SyncError as exc:
             log_err(str(exc))
             if debug:
