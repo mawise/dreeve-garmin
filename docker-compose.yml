@@ -1,0 +1,19 @@
+services:
+  garmin-personal-sync:
+    image: ghcr.io/mawise/dreeve-garmin:latest
+    build:
+      context: ./garmin-sync
+      dockerfile: Dockerfile
+    container_name: dreeve-garmin-sync
+    restart: unless-stopped
+    environment:
+      GARMIN_API_KEY: ${GARMIN_API_KEY}
+      GARMIN_API_BASE_URL: https://personal.connectapi.garmin.com
+      ACTIVITY_LIMIT: "5"
+      SYNC_INTERVAL_SECONDS: "3600"
+      DREEVE_WATCH_DIR: /var/www/watch
+      STATE_FILE: /data/imported_activities.json
+    volumes:
+      - ./watch:/var/www/watch
+      - ./storage/garmin-sync:/data
+
