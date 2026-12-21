@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 STOP = False
@@ -139,6 +140,31 @@ def fetch_token(base_url: str, api_key: str, timeout: int, max_body: int, debug:
     return token
 
 
+def api_request(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    timeout: int,
+    stage: str,
+    max_body: int,
+    debug: bool,
+    body: bytes | None = None,
+) -> bytes:
+    accept = headers.get("Accept", "")
+    log_debug(debug, f"stage={stage} method={method} url={url} accept={accept!r}")
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            data = resp.read()
+            log_debug(debug, f"stage={stage} status={resp.status} content_type={content_type!r} bytes={len(data)}")
+            return data
+    except urllib.error.HTTPError as exc:
+        raise SyncError(stage, format_http_error(exc, stage, method, url, accept, max_body)) from exc
+    except urllib.error.URLError as exc:
+        raise SyncError(stage, f"stage={stage} method={method} url={url} network_error={exc.reason!r}") from exc
+
+
 def api_get(
     base_url: str,
     path: str,
@@ -153,48 +179,44 @@ def api_get(
     url = f"{base_url}{path}"
     if params:
         url = f"{url}?{urllib.parse.urlencode(params)}"
-    log_debug(debug, f"stage={stage} method=GET url={url} accept={accept!r}")
-
-    req = urllib.request.Request(
+    return api_request(
+        "GET",
         url,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": accept,
-        },
+        {"Authorization": f"Bearer {token}", "Accept": accept},
+        timeout,
+        stage,
+        max_body,
+        debug,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            content_type = resp.headers.get("Content-Type", "")
-            data = resp.read()
-            log_debug(debug, f"stage={stage} status={resp.status} content_type={content_type!r} bytes={len(data)}")
-            return data
-    except urllib.error.HTTPError as exc:
-        raise SyncError(stage, format_http_error(exc, stage, "GET", url, accept, max_body)) from exc
-    except urllib.error.URLError as exc:
-        raise SyncError(stage, f"stage={stage} method=GET url={url} network_error={exc.reason!r}") from exc
 
 
-def load_state(state_path: Path) -> set[str]:
+def load_state(state_path: Path) -> dict:
     if not state_path.exists():
-        return set()
+        return {"imported_ids": [], "pending_metadata": []}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise SyncError("state_load", f"stage=state_load path={state_path} error={exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("imported_ids", []), list):
         raise SyncError("state_load", f"stage=state_load path={state_path} unexpected_schema")
-    return set(str(x) for x in data["imported_ids"])
+    pending = data.get("pending_metadata", [])
+    if not isinstance(pending, list):
+        pending = []
+    return {
+        "imported_ids": [str(x) for x in data["imported_ids"]],
+        "pending_metadata": pending,
+    }
 
 
-def save_state(state_path: Path, imported_ids: set[str]) -> None:
+def save_state(state_path: Path, state: dict) -> None:
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = state_path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"imported_ids": sorted(imported_ids)}, indent=2),
-            encoding="utf-8",
-        )
+        payload = {
+            "imported_ids": sorted(set(str(x) for x in state.get("imported_ids", []))),
+            "pending_metadata": state.get("pending_metadata", []),
+        }
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(state_path)
     except Exception as exc:
         raise SyncError("state_save", f"stage=state_save path={state_path} error={exc}") from exc
@@ -226,10 +248,7 @@ def extract_and_write_fit(activity_id: str, archive_bytes: bytes, watch_dir: Pat
             raise SyncError(stage, f"stage={stage} activity_id={activity_id} bad_zip={exc}") from exc
 
         if written == 0:
-            raise SyncError(
-                stage,
-                f"stage={stage} activity_id={activity_id} no_fit_in_zip members={members!r}",
-            )
+            raise SyncError(stage, f"stage={stage} activity_id={activity_id} no_fit_in_zip members={members!r}")
         return written
 
     if len(archive_bytes) < 12:
@@ -246,6 +265,162 @@ def extract_and_write_fit(activity_id: str, archive_bytes: bytes, watch_dir: Pat
     return 1
 
 
+def parse_epoch_seconds(value) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) / 1000.0 if float(value) > 1e11 else float(value)
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def find_matching_dreeve_activity(
+    dreeve_url: str,
+    dreeve_key: str,
+    start_epoch: float | None,
+    timeout: int,
+    max_body: int,
+    debug: bool,
+) -> str | None:
+    url = f"{dreeve_url}/api/v1/activities?pagination[size]=50"
+    raw = api_request(
+        "GET",
+        url,
+        {"Authorization": f"Bearer {dreeve_key}", "Accept": "application/json"},
+        timeout,
+        "dreeve_list_activities",
+        max_body,
+        debug,
+    )
+    payload = json.loads(raw.decode("utf-8"))
+    items = payload if isinstance(payload, list) else payload.get("data") or payload.get("activities") or payload.get("items") or []
+    if not isinstance(items, list):
+        return None
+
+    if start_epoch is None:
+        first = items[0] if items else None
+        return str(first.get("id")) if isinstance(first, dict) and first.get("id") is not None else None
+
+    best_id = None
+    best_diff = 120.0  # seconds tolerance
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id")
+        if item_id is None:
+            continue
+        for key in ("startTime", "startedAt", "start_time", "started_at", "date"):
+            ts = parse_epoch_seconds(item.get(key))
+            if ts is not None:
+                diff = abs(ts - start_epoch)
+                if diff <= best_diff:
+                    best_diff = diff
+                    best_id = str(item_id)
+                break
+    return best_id
+
+
+def process_pending_metadata(
+    base_url: str,
+    token: str,
+    state: dict,
+    state_path: Path,
+    dreeve_url: str,
+    dreeve_key: str,
+    timeout: int,
+    max_body: int,
+    debug: bool,
+    max_attempts: int,
+) -> None:
+    if not dreeve_url or not dreeve_key:
+        return
+
+    now = time.time()
+    remaining = []
+    changed = False
+
+    for job in state.get("pending_metadata", []):
+        activity_id = str(job.get("activity_id", ""))
+        due_at = float(job.get("due_at", 0))
+        attempts = int(job.get("attempts", 0))
+        start_epoch = job.get("start_epoch")
+
+        if not activity_id or due_at > now:
+            remaining.append(job)
+            continue
+
+        try:
+            raw_summary = api_get(
+                base_url,
+                f"/activity-service/activity/{urllib.parse.quote(activity_id)}",
+                token,
+                timeout,
+                stage="garmin_activity_summary",
+                accept="application/json",
+                max_body=max_body,
+                debug=debug,
+            )
+            summary = json.loads(raw_summary.decode("utf-8"))
+            name = summary.get("activityName")
+            description = summary.get("description")
+
+            dreeve_id = find_matching_dreeve_activity(
+                dreeve_url, dreeve_key, start_epoch, timeout, max_body, debug
+            )
+            if not dreeve_id:
+                raise SyncError("dreeve_match", f"No Dreeve activity matched garmin_id={activity_id}")
+
+            patch_body = {}
+            if isinstance(name, str) and name.strip():
+                patch_body["name"] = name.strip()
+            if isinstance(description, str):
+                patch_body["description"] = description
+
+            if patch_body:
+                api_request(
+                    "PATCH",
+                    f"{dreeve_url}/api/v1/activities/{urllib.parse.quote(dreeve_id)}",
+                    {
+                        "Authorization": f"Bearer {dreeve_key}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                    },
+                    timeout,
+                    "dreeve_patch_activity",
+                    max_body,
+                    debug,
+                    body=json.dumps(patch_body).encode("utf-8"),
+                )
+            log_info(f"Updated Dreeve activity {dreeve_id} from Garmin activity {activity_id}")
+            changed = True
+        except Exception as exc:
+            attempts += 1
+            if attempts >= max_attempts:
+                log_err(f"Dropping metadata sync for activity {activity_id} after {attempts} attempts: {exc}")
+                changed = True
+            else:
+                backoff = min(3600, 300 * attempts)
+                job["attempts"] = attempts
+                job["due_at"] = now + backoff
+                remaining.append(job)
+                changed = True
+                log_err(f"Metadata sync retry {attempts}/{max_attempts} for {activity_id} in {backoff}s: {exc}")
+
+    if changed:
+        state["pending_metadata"] = remaining
+        save_state(state_path, state)
+
+
 def sync_once(
     base_url: str,
     api_key: str,
@@ -256,6 +431,10 @@ def sync_once(
     max_body: int,
     debug: bool,
     download_accept: str,
+    metadata_delay_seconds: int,
+    metadata_max_attempts: int,
+    dreeve_url: str,
+    dreeve_key: str,
 ) -> None:
     token = fetch_token(base_url, api_key, timeout, max_body, debug)
 
@@ -274,30 +453,24 @@ def sync_once(
         payload = json.loads(raw_activities.decode("utf-8"))
     except Exception as exc:
         preview = raw_activities[:max_body].decode("utf-8", errors="replace")
-        raise SyncError(
-            "parse_activities",
-            f"stage=parse_activities error={exc} body={preview!r}",
-        ) from exc
+        raise SyncError("parse_activities", f"stage=parse_activities error={exc} body={preview!r}") from exc
 
     activities = payload if isinstance(payload, list) else payload.get("activities", [])
     if not isinstance(activities, list):
-        raise SyncError(
-            "parse_activities",
-            f"stage=parse_activities unexpected_type={type(activities).__name__}",
-        )
+        raise SyncError("parse_activities", f"stage=parse_activities unexpected_type={type(activities).__name__}")
 
-    imported = load_state(state_path)
+    state = load_state(state_path)
+    imported = set(state["imported_ids"])
+    pending_by_id = {str(j.get("activity_id")): j for j in state["pending_metadata"] if isinstance(j, dict)}
     new_count = 0
+    now = time.time()
 
     for act in activities:
         if not isinstance(act, dict):
             log_err(f"stage=parse_activities skipping non-dict item={act!r}")
             continue
         activity_id = str(act.get("activityId") or act.get("id") or "")
-        if not activity_id:
-            log_err(f"stage=parse_activities activity missing id keys={sorted(act.keys())!r}")
-            continue
-        if activity_id in imported:
+        if not activity_id or activity_id in imported:
             continue
 
         archive_bytes = api_get(
@@ -310,14 +483,41 @@ def sync_once(
             max_body=max_body,
             debug=debug,
         )
-
         files_written = extract_and_write_fit(activity_id, archive_bytes, watch_dir)
         imported.add(activity_id)
         new_count += files_written
-        log_info(f"Imported activity {activity_id} ({files_written} .fit file(s))")
 
-    save_state(state_path, imported)
+        start_epoch = None
+        for key in ("startTimeGMT", "startTimeLocal", "beginTimestamp"):
+            start_epoch = parse_epoch_seconds(act.get(key))
+            if start_epoch is not None:
+                break
+
+        pending_by_id[activity_id] = {
+            "activity_id": activity_id,
+            "due_at": now + metadata_delay_seconds,
+            "attempts": 0,
+            "start_epoch": start_epoch,
+        }
+        log_info(f"Imported activity {activity_id} ({files_written} .fit file(s)); metadata scheduled in {metadata_delay_seconds}s")
+
+    state["imported_ids"] = sorted(imported)
+    state["pending_metadata"] = list(pending_by_id.values())
+    save_state(state_path, state)
     log_info(f"Sync complete: checked {len(activities)} activities, imported {new_count} new .fit file(s)")
+
+    process_pending_metadata(
+        base_url=base_url,
+        token=token,
+        state=state,
+        state_path=state_path,
+        dreeve_url=dreeve_url,
+        dreeve_key=dreeve_key,
+        timeout=timeout,
+        max_body=max_body,
+        debug=debug,
+        max_attempts=metadata_max_attempts,
+    )
 
 
 def main() -> int:
@@ -336,16 +536,34 @@ def main() -> int:
     base_url = os.environ.get("GARMIN_API_BASE_URL", "https://personal.connectapi.garmin.com").rstrip("/")
     watch_dir = Path(os.environ.get("DREEVE_WATCH_DIR", "/var/www/watch"))
     state_path = Path(os.environ.get("STATE_FILE", "/data/imported_activities.json"))
-    download_accept = os.environ.get("ACTIVITY_DOWNLOAD_ACCEPT", "application/x-zip-compressed").strip()
     limit = env_int("ACTIVITY_LIMIT", 5)
     interval = env_int("SYNC_INTERVAL_SECONDS", 3600)
     timeout = env_int("HTTP_TIMEOUT_SECONDS", 30)
     max_body = env_int("ERROR_BODY_MAX_BYTES", 1024)
     debug = env_bool("LOG_DEBUG", False)
+    download_accept = os.environ.get("ACTIVITY_DOWNLOAD_ACCEPT", "application/x-zip-compressed").strip()
+    metadata_delay_seconds = env_int("METADATA_DELAY_SECONDS", 600)
+    metadata_max_attempts = env_int("METADATA_MAX_ATTEMPTS", 6)
+    dreeve_url = os.environ.get("DREEVE_API_URL", "").strip().rstrip("/")
+    dreeve_key = os.environ.get("DREEVE_API_KEY", "").strip()
 
     while not STOP:
         try:
-            sync_once(base_url, api_key, watch_dir, state_path, limit, timeout, max_body, debug, download_accept)
+            sync_once(
+                base_url=base_url,
+                api_key=api_key,
+                watch_dir=watch_dir,
+                state_path=state_path,
+                limit=limit,
+                timeout=timeout,
+                max_body=max_body,
+                debug=debug,
+                download_accept=download_accept,
+                metadata_delay_seconds=metadata_delay_seconds,
+                metadata_max_attempts=metadata_max_attempts,
+                dreeve_url=dreeve_url,
+                dreeve_key=dreeve_key,
+            )
         except SyncError as exc:
             log_err(str(exc))
             if debug:
