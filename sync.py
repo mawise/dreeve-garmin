@@ -66,6 +66,15 @@ def log_debug(enabled: bool, msg: str) -> None:
         print(f"{ts} DEBUG {msg}", file=sys.stderr, flush=True)
 
 
+def truncate_text(text: str, max_bytes: int) -> str:
+    compact = " ".join(text.split())
+    raw = compact.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return compact
+    clipped = raw[:max_bytes].decode("utf-8", errors="replace")
+    return f"{clipped}... (truncated, {len(raw)} bytes total)"
+
+
 def format_http_error(
     exc: urllib.error.HTTPError,
     stage: str,
@@ -86,11 +95,7 @@ def format_http_error(
         raw_body = exc.read()
         exc.close()
         if raw_body:
-            text = raw_body.decode("utf-8", errors="replace").strip()
-            text = " ".join(text.split())
-            if len(text) > max_body:
-                text = f"{text[:max_body]}... (truncated, {len(raw_body)} bytes total)"
-            body_preview = text
+            body_preview = truncate_text(raw_body.decode("utf-8", errors="replace").strip(), max_body)
     except Exception as read_exc:
         body_preview = f"<failed to read body: {read_exc}>"
 
@@ -148,6 +153,31 @@ def fetch_token(base_url: str, api_key: str, timeout: int, max_body: int, debug:
     return token
 
 
+def api_request_with_response(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    timeout: int,
+    stage: str,
+    max_body: int,
+    debug: bool,
+    body: bytes | None = None,
+) -> tuple[int, bytes]:
+    accept = headers.get("Accept", "")
+    log_debug(debug, f"stage={stage} method={method} url={url} accept={accept!r}")
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            data = resp.read()
+            log_debug(debug, f"stage={stage} status={resp.status} content_type={content_type!r} bytes={len(data)}")
+            return resp.status, data
+    except urllib.error.HTTPError as exc:
+        raise SyncError(stage, format_http_error(exc, stage, method, url, accept, max_body)) from exc
+    except urllib.error.URLError as exc:
+        raise SyncError(stage, f"stage={stage} method={method} url={url} network_error={exc.reason!r}") from exc
+
+
 def api_request(
     method: str,
     url: str,
@@ -158,19 +188,17 @@ def api_request(
     debug: bool,
     body: bytes | None = None,
 ) -> bytes:
-    accept = headers.get("Accept", "")
-    log_debug(debug, f"stage={stage} method={method} url={url} accept={accept!r}")
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            content_type = resp.headers.get("Content-Type", "")
-            data = resp.read()
-            log_debug(debug, f"stage={stage} status={resp.status} content_type={content_type!r} bytes={len(data)}")
-            return data
-    except urllib.error.HTTPError as exc:
-        raise SyncError(stage, format_http_error(exc, stage, method, url, accept, max_body)) from exc
-    except urllib.error.URLError as exc:
-        raise SyncError(stage, f"stage={stage} method={method} url={url} network_error={exc.reason!r}") from exc
+    _, data = api_request_with_response(
+        method=method,
+        url=url,
+        headers=headers,
+        timeout=timeout,
+        stage=stage,
+        max_body=max_body,
+        debug=debug,
+        body=body,
+    )
+    return data
 
 
 def api_get(
@@ -453,9 +481,12 @@ def process_pending_metadata(
                 patch_body["description"] = description
 
             if patch_body:
-                api_request(
+                patch_url = f"{dreeve_url}/api/v1/activities/{urllib.parse.quote(dreeve_id)}"
+                patch_payload = json.dumps(patch_body)
+                log_info(f"PATCH request url={patch_url} payload={patch_payload}")
+                status, raw_response = api_request_with_response(
                     "PATCH",
-                    f"{dreeve_url}/api/v1/activities/{urllib.parse.quote(dreeve_id)}",
+                    patch_url,
                     {
                         "Authorization": f"Bearer {dreeve_key}",
                         "Content-Type": "application/json",
@@ -465,8 +496,11 @@ def process_pending_metadata(
                     "dreeve_patch_activity",
                     max_body,
                     debug,
-                    body=json.dumps(patch_body).encode("utf-8"),
+                    body=patch_payload.encode("utf-8"),
                 )
+                response_text = raw_response.decode("utf-8", errors="replace").strip()
+                response_preview = truncate_text(response_text, max_body) if response_text else "<empty>"
+                log_info(f"PATCH response status={status} body={response_preview}")
             log_info(f"Updated Dreeve activity {dreeve_id} from Garmin activity {activity_id}")
             changed = True
         except Exception as exc:
