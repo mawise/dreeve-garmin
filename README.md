@@ -2,6 +2,12 @@
 
 Sidecar container that pulls recent activities from the Garmin Connect Personal API, drops `.fit` files into a Dreeve `watch/` directory, and queues a delayed metadata pass to copy the activity name and description into Dreeve.
 
+## API Token
+
+Log into the Garmin Connect website and request your personal token here: https://connect.garmin.com/app/settings/personalApiToken
+
+Tokens are valid for up to one year, so you will need to replace the token whenever it expires.
+
 ## Sidecar setup
 
 Add it to your Dreeve `docker-compose.yml`:
