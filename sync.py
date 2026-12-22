@@ -24,6 +24,29 @@ DEBUG_HEADERS = (
     "retry-after",
 )
 
+DREVE_LOCAL_KEYS = (
+    "startDateLocal",
+    "start_date_local",
+    "startTimeLocal",
+    "start_time_local",
+)
+
+DREVE_UTC_OR_AWARE_KEYS = (
+    "startTimeGMT",
+    "start_time_gmt",
+    "startUtc",
+    "start_utc",
+    "startedAt",
+    "started_at",
+    "startTime",
+    "start_time",
+    "startDate",
+    "start_date",
+    "beginTimestamp",
+    "begin_timestamp",
+    "date",
+)
+
 
 class SyncError(RuntimeError):
     def __init__(self, stage: str, message: str, context: dict | None = None):
@@ -65,7 +88,14 @@ def log_debug(enabled: bool, msg: str) -> None:
         print(f"{ts} DEBUG {msg}", file=sys.stderr, flush=True)
 
 
-def format_http_error(exc: urllib.error.HTTPError, stage: str, method: str, url: str, accept: str, max_body: int) -> str:
+def format_http_error(
+    exc: urllib.error.HTTPError,
+    stage: str,
+    method: str,
+    url: str,
+    accept: str,
+    max_body: int,
+) -> str:
     headers_subset = {}
     if exc.headers:
         for key in DEBUG_HEADERS:
@@ -265,11 +295,32 @@ def extract_and_write_fit(activity_id: str, archive_bytes: bytes, watch_dir: Pat
     return 1
 
 
-def parse_epoch_seconds(value) -> float | None:
+def parse_naive_local_dt(value) -> datetime | None:
+    """Parse a local timestamp into a timezone-naive datetime (stripping any offset)."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def normalize_naive_local_str(value) -> str | None:
+    dt = parse_naive_local_dt(value)
+    return dt.isoformat(timespec="seconds") if dt is not None else None
+
+
+def parse_utc_epoch(value) -> float | None:
+    """Parse an explicit UTC epoch (sec/ms) or timezone-aware ISO string into UTC epoch seconds."""
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value) / 1000.0 if float(value) > 1e11 else float(value)
+        num = float(value)
+        return num / 1000.0 if num > 1e11 else num
     if isinstance(value, str):
         s = value.strip()
         if not s:
@@ -277,17 +328,34 @@ def parse_epoch_seconds(value) -> float | None:
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.timestamp()
+                return None
+            return dt.astimezone(timezone.utc).timestamp()
         except ValueError:
             return None
     return None
 
 
+def extract_garmin_typed_times(act: dict) -> tuple[str | None, float | None]:
+    start_local_naive = None
+    for key in ("startTimeLocal", "start_time_local"):
+        start_local_naive = normalize_naive_local_str(act.get(key))
+        if start_local_naive is not None:
+            break
+
+    start_utc_epoch = None
+    for key in ("startTimeGMT", "start_time_gmt", "beginTimestamp", "begin_timestamp"):
+        start_utc_epoch = parse_utc_epoch(act.get(key))
+        if start_utc_epoch is not None:
+            break
+
+    return start_local_naive, start_utc_epoch
+
+
 def find_matching_dreeve_activity(
     dreeve_url: str,
     dreeve_key: str,
-    start_epoch: float | None,
+    start_local_naive: str | None,
+    start_utc_epoch: float | None,
     timeout: int,
     max_body: int,
     debug: bool,
@@ -303,31 +371,70 @@ def find_matching_dreeve_activity(
         debug,
     )
     payload = json.loads(raw.decode("utf-8"))
-    items = payload if isinstance(payload, list) else payload.get("data") or payload.get("activities") or payload.get("items") or []
-    if not isinstance(items, list):
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = (
+            payload.get("activities")
+            or payload.get("data")
+            or payload.get("items")
+            or payload.get("results")
+            or []
+        )
+    else:
+        items = []
+
+    if not isinstance(items, list) or not items:
         return None
 
-    if start_epoch is None:
-        first = items[0] if items else None
-        return str(first.get("id")) if isinstance(first, dict) and first.get("id") is not None else None
+    target_local_dt = parse_naive_local_dt(start_local_naive)
+    tolerance_seconds = 180.0
 
-    best_id = None
-    best_diff = 120.0  # seconds tolerance
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        item_id = item.get("id")
-        if item_id is None:
-            continue
-        for key in ("startTime", "startedAt", "start_time", "started_at", "date"):
-            ts = parse_epoch_seconds(item.get(key))
-            if ts is not None:
-                diff = abs(ts - start_epoch)
-                if diff <= best_diff:
-                    best_diff = diff
-                    best_id = str(item_id)
-                break
-    return best_id
+    # 1. Strict local-to-local match (never compared against UTC).
+    if target_local_dt is not None:
+        best_id = None
+        best_diff = tolerance_seconds
+        for item in items:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            for key in DREVE_LOCAL_KEYS:
+                if key in item:
+                    cand_dt = parse_naive_local_dt(item.get(key))
+                    if cand_dt is not None:
+                        diff = abs((cand_dt - target_local_dt).total_seconds())
+                        if diff <= best_diff:
+                            best_diff = diff
+                            best_id = str(item["id"])
+                        break
+        if best_id is not None:
+            return best_id
+
+    # 2. Strict UTC/aware-to-UTC match (never compared against naive local).
+    if start_utc_epoch is not None:
+        best_id = None
+        best_diff = tolerance_seconds
+        for item in items:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            for key in DREVE_UTC_OR_AWARE_KEYS:
+                if key in item:
+                    cand_epoch = parse_utc_epoch(item.get(key))
+                    if cand_epoch is not None:
+                        diff = abs(cand_epoch - start_utc_epoch)
+                        if diff <= best_diff:
+                            best_diff = diff
+                            best_id = str(item["id"])
+                        break
+        if best_id is not None:
+            return best_id
+
+    # 3. Only if neither typed timestamp is available, fall back to the most recent item.
+    if target_local_dt is None and start_utc_epoch is None:
+        first = items[0]
+        if isinstance(first, dict) and first.get("id") is not None:
+            return str(first["id"])
+
+    return None
 
 
 def process_pending_metadata(
@@ -353,7 +460,8 @@ def process_pending_metadata(
         activity_id = str(job.get("activity_id", ""))
         due_at = float(job.get("due_at", 0))
         attempts = int(job.get("attempts", 0))
-        start_epoch = job.get("start_epoch")
+        start_local_naive = job.get("start_local_naive")
+        start_utc_epoch = job.get("start_utc_epoch")
 
         if not activity_id or due_at > now:
             remaining.append(job)
@@ -375,10 +483,20 @@ def process_pending_metadata(
             description = summary.get("description")
 
             dreeve_id = find_matching_dreeve_activity(
-                dreeve_url, dreeve_key, start_epoch, timeout, max_body, debug
+                dreeve_url=dreeve_url,
+                dreeve_key=dreeve_key,
+                start_local_naive=start_local_naive,
+                start_utc_epoch=start_utc_epoch,
+                timeout=timeout,
+                max_body=max_body,
+                debug=debug,
             )
             if not dreeve_id:
-                raise SyncError("dreeve_match", f"No Dreeve activity matched garmin_id={activity_id}")
+                raise SyncError(
+                    "dreeve_match",
+                    f"No Dreeve activity matched garmin_id={activity_id} "
+                    f"start_local_naive={start_local_naive!r} start_utc_epoch={start_utc_epoch!r}",
+                )
 
             patch_body = {}
             if isinstance(name, str) and name.strip():
@@ -487,19 +605,18 @@ def sync_once(
         imported.add(activity_id)
         new_count += files_written
 
-        start_epoch = None
-        for key in ("startTimeGMT", "startTimeLocal", "beginTimestamp"):
-            start_epoch = parse_epoch_seconds(act.get(key))
-            if start_epoch is not None:
-                break
-
+        start_local_naive, start_utc_epoch = extract_garmin_typed_times(act)
         pending_by_id[activity_id] = {
             "activity_id": activity_id,
             "due_at": now + metadata_delay_seconds,
             "attempts": 0,
-            "start_epoch": start_epoch,
+            "start_local_naive": start_local_naive,
+            "start_utc_epoch": start_utc_epoch,
         }
-        log_info(f"Imported activity {activity_id} ({files_written} .fit file(s)); metadata scheduled in {metadata_delay_seconds}s")
+        log_info(
+            f"Imported activity {activity_id} ({files_written} .fit file(s)); "
+            f"metadata scheduled in {metadata_delay_seconds}s"
+        )
 
     state["imported_ids"] = sorted(imported)
     state["pending_metadata"] = list(pending_by_id.values())
