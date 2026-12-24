@@ -9,6 +9,8 @@ services:
     environment:
       GARMIN_API_KEY: ${GARMIN_API_KEY}
       GARMIN_API_BASE_URL: https://personal.connectapi.garmin.com
+      DREEVE_TZ: ${TZ}
+      DREEVE_API_URL: ${APP_URL}
       ACTIVITY_LIMIT: "5"
       SYNC_INTERVAL_SECONDS: "3600"
       DREEVE_WATCH_DIR: /var/www/watch

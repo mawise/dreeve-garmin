@@ -20,7 +20,8 @@ services:
     restart: unless-stopped
     environment:
       GARMIN_API_KEY: ${GARMIN_API_KEY}
-      DREEVE_API_URL: http://app:8080
+      DREEVE_API_URL: ${APP_URL}
+      DREEVE_TZ: ${TZ}
       DREEVE_API_KEY: ${DREEVE_API_KEY}
       ACTIVITY_LIMIT: "5"
       SYNC_INTERVAL_SECONDS: "3600"
