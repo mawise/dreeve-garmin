@@ -2,6 +2,7 @@ import argparse
 import io
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -10,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -24,6 +25,12 @@ DEBUG_HEADERS = (
     "x-amzn-requestid",
     "retry-after",
 )
+
+DEFAULT_MATCH_TOLERANCE_SECONDS = 120.0
+TRIMMED_MATCH_TOLERANCE_SECONDS = 600.0
+DREEVE_SEARCH_WINDOW_DAYS = 2
+
+_FRAC_SECONDS_RE = re.compile(r"(\.\d+)(?=$|[+-]\d{2}:?\d{2}|Z$)")
 
 
 class SyncError(RuntimeError):
@@ -310,14 +317,22 @@ def _get_nested(data: dict, *keys: str):
     return cur
 
 
+def _normalize_iso_fraction(match: re.Match[str]) -> str:
+    frac = match.group(1)[1:]
+    return "." + frac[:6].ljust(6, "0")
+
+
 def _parse_iso_datetime(value) -> datetime | None:
     if not isinstance(value, str):
         return None
     s = value.strip()
     if not s:
         return None
+    normalized = _FRAC_SECONDS_RE.sub(_normalize_iso_fraction, s)
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return datetime.fromisoformat(normalized)
     except ValueError:
         return None
 
@@ -334,45 +349,88 @@ def _resolve_zone(tz_name: str | None) -> ZoneInfo | None:
         return None
 
 
-def parse_timestamp_to_utc_epoch(value, default_tz: ZoneInfo | None = None) -> float | None:
+def load_dreeve_zone() -> ZoneInfo:
+    tz_name = (os.environ.get("DREEVE_TZ") or os.environ.get("TZ") or "").strip()
+    if not tz_name:
+        raise SyncError(
+            "config",
+            "DREEVE_TZ or TZ must be set so Dreeve startDateLocal can be converted to UTC",
+        )
+    zone = _resolve_zone(tz_name)
+    if zone is None:
+        raise SyncError(
+            "config",
+            f"Unknown timezone {tz_name!r} (install system tzdata or `pip install tzdata`)",
+        )
+    return zone
+
+
+def parse_timestamp_to_utc_epoch(value, default_tz: ZoneInfo | timezone | None = None) -> float | None:
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value) / 1000.0 if float(value) > 1e11 else float(value)
+        num = float(value)
+        if num <= 0:
+            return None
+        return num / 1000.0 if num > 1e11 else num
     dt = _parse_iso_datetime(value)
     if dt is None:
         return None
     if dt.tzinfo is None:
-        tz = default_tz if default_tz is not None else timezone.utc
-        dt = dt.replace(tzinfo=tz)
+        if default_tz is None:
+            return None
+        dt = dt.replace(tzinfo=default_tz)
     return dt.astimezone(timezone.utc).timestamp()
 
 
-def extract_garmin_start_utc_epoch(summary: dict) -> tuple[float | None, ZoneInfo | None]:
-    tz_unit = summary.get("timeZoneUnitDTO") if isinstance(summary.get("timeZoneUnitDTO"), dict) else {}
-    tz_name = tz_unit.get("timeZone") or tz_unit.get("unitKey")
-    zone = _resolve_zone(tz_name)
-
+def extract_garmin_start_utc_epoch(summary: dict) -> float | None:
     start_gmt = _get_nested(summary, "summaryDTO", "startTimeGMT")
     epoch = parse_timestamp_to_utc_epoch(start_gmt, default_tz=timezone.utc)
     if epoch is not None:
-        return epoch, zone
+        return epoch
+
+    start_gmt_double = _get_nested(summary, "summaryDTO", "startTimeGMTDoubleValue")
+    epoch = parse_timestamp_to_utc_epoch(start_gmt_double, default_tz=timezone.utc)
+    if epoch is not None:
+        return epoch
+
+    tz_unit = summary.get("timeZoneUnitDTO") if isinstance(summary.get("timeZoneUnitDTO"), dict) else {}
+    tz_name = tz_unit.get("timeZone") or tz_unit.get("unitKey")
+    garmin_zone = _resolve_zone(tz_name)
+    if garmin_zone is None:
+        return None
 
     start_local = _get_nested(summary, "summaryDTO", "startTimeLocal")
-    epoch = parse_timestamp_to_utc_epoch(start_local, default_tz=zone)
-    return epoch, zone
+    return parse_timestamp_to_utc_epoch(start_local, default_tz=garmin_zone)
 
 
 def find_matching_dreeve_activity(
     dreeve_url: str,
     dreeve_key: str,
     target_utc_epoch: float | None,
-    garmin_zone: ZoneInfo | None,
+    dreeve_zone: ZoneInfo,
+    is_trimmed: bool,
     timeout: int,
     max_body: int,
     debug: bool,
 ) -> str | None:
-    url = f"{dreeve_url}/api/v1/activities?pagination[size]=50"
+    if target_utc_epoch is None:
+        log_err("Cannot match Dreeve activity: Garmin start timestamp could not be parsed")
+        return None
+
+    target_local = datetime.fromtimestamp(target_utc_epoch, tz=dreeve_zone)
+    date_from = (target_local - timedelta(days=DREEVE_SEARCH_WINDOW_DAYS)).date().isoformat()
+    date_to = (target_local + timedelta(days=DREEVE_SEARCH_WINDOW_DAYS)).date().isoformat()
+
+    query = urllib.parse.urlencode(
+        {
+            "pagination[size]": 50,
+            "filters[from]": date_from,
+            "filters[to]": date_to,
+        },
+        safe="[]",
+    )
+    url = f"{dreeve_url}/api/v1/activities?{query}"
     raw = api_request(
         "GET",
         url,
@@ -382,21 +440,26 @@ def find_matching_dreeve_activity(
         max_body,
         debug,
     )
-    payload = json.loads(raw.decode("utf-8"))
-    items = (
-        payload
-        if isinstance(payload, list)
-        else payload.get("data") or payload.get("activities") or payload.get("items") or []
-    )
-    if not isinstance(items, list):
-        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        preview = truncate_text(raw.decode("utf-8", errors="replace"), max_body)
+        raise SyncError("dreeve_list_activities", f"stage=dreeve_list_activities invalid_json={exc} body={preview!r}") from exc
 
-    if target_utc_epoch is None:
-        first = items[0] if items else None
-        return str(first.get("id")) if isinstance(first, dict) and first.get("id") is not None else None
+    if not isinstance(payload, dict) or not isinstance(payload.get("activities"), list):
+        got = list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__
+        raise SyncError(
+            "dreeve_list_activities",
+            f"stage=dreeve_list_activities unexpected_schema expected_key='activities' got={got!r}",
+        )
 
-    best_id = None
-    best_diff = 120.0  # seconds tolerance
+    items = payload["activities"]
+    tolerance_seconds = TRIMMED_MATCH_TOLERANCE_SECONDS if is_trimmed else DEFAULT_MATCH_TOLERANCE_SECONDS
+
+    best_id: str | None = None
+    best_diff = tolerance_seconds
+    closest: tuple[float, str, object] | None = None
+
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -404,13 +467,23 @@ def find_matching_dreeve_activity(
         if item_id is None:
             continue
         start_local = item.get("startDateLocal")
-        ts = parse_timestamp_to_utc_epoch(start_local, default_tz=garmin_zone)
+        ts = parse_timestamp_to_utc_epoch(start_local, default_tz=dreeve_zone)
         if ts is None:
             continue
         diff = abs(ts - target_utc_epoch)
-        if diff <= best_diff:
+        if closest is None or diff < closest[0]:
+            closest = (round(diff, 2), str(item_id), start_local)
+        if diff <= tolerance_seconds and (best_id is None or diff < best_diff):
             best_diff = diff
             best_id = str(item_id)
+
+    if best_id is None:
+        target_utc_iso = datetime.fromtimestamp(target_utc_epoch, tz=timezone.utc).isoformat()
+        log_err(
+            f"Dreeve match failed: target_utc={target_utc_iso} dreeve_tz={dreeve_zone.key} "
+            f"range={date_from}..{date_to} trimmed={is_trimmed} tolerance_s={tolerance_seconds:g} "
+            f"candidates={len(items)} closest={closest}"
+        )
     return best_id
 
 
@@ -421,12 +494,13 @@ def process_pending_metadata(
     state_path: Path,
     dreeve_url: str,
     dreeve_key: str,
+    dreeve_zone: ZoneInfo | None,
     timeout: int,
     max_body: int,
     debug: bool,
     max_attempts: int,
 ) -> None:
-    if not dreeve_url or not dreeve_key:
+    if not dreeve_url or not dreeve_key or dreeve_zone is None:
         return
 
     now = time.time()
@@ -457,19 +531,21 @@ def process_pending_metadata(
             summary = json.loads(raw_summary.decode("utf-8"))
             name = summary.get("activityName")
             description = summary.get("description")
+            is_trimmed = bool(_get_nested(summary, "metadataDTO", "trimmed"))
 
-            target_utc_epoch, garmin_zone = extract_garmin_start_utc_epoch(summary)
-            if target_utc_epoch is None and isinstance(fallback_epoch, (int, float)):
+            target_utc_epoch = extract_garmin_start_utc_epoch(summary)
+            if target_utc_epoch is None and isinstance(fallback_epoch, (int, float)) and fallback_epoch > 0:
                 target_utc_epoch = float(fallback_epoch)
 
             dreeve_id = find_matching_dreeve_activity(
-                dreeve_url,
-                dreeve_key,
-                target_utc_epoch,
-                garmin_zone,
-                timeout,
-                max_body,
-                debug,
+                dreeve_url=dreeve_url,
+                dreeve_key=dreeve_key,
+                target_utc_epoch=target_utc_epoch,
+                dreeve_zone=dreeve_zone,
+                is_trimmed=is_trimmed,
+                timeout=timeout,
+                max_body=max_body,
+                debug=debug,
             )
             if not dreeve_id:
                 raise SyncError("dreeve_match", f"No Dreeve activity matched garmin_id={activity_id}")
@@ -535,6 +611,7 @@ def sync_once(
     metadata_max_attempts: int,
     dreeve_url: str,
     dreeve_key: str,
+    dreeve_zone: ZoneInfo | None,
 ) -> None:
     token = fetch_token(base_url, api_key, timeout, max_body, debug)
 
@@ -588,7 +665,7 @@ def sync_once(
         new_count += files_written
 
         start_epoch = parse_timestamp_to_utc_epoch(
-            _get_nested(act, "summaryDTO", "startTimeGMT"),
+            act.get("startTimeGMT") or _get_nested(act, "summaryDTO", "startTimeGMT"),
             default_tz=timezone.utc,
         )
 
@@ -615,6 +692,7 @@ def sync_once(
         state_path=state_path,
         dreeve_url=dreeve_url,
         dreeve_key=dreeve_key,
+        dreeve_zone=dreeve_zone,
         timeout=timeout,
         max_body=max_body,
         debug=debug,
@@ -649,6 +727,15 @@ def main() -> int:
     dreeve_url = os.environ.get("DREEVE_API_URL", "").strip().rstrip("/")
     dreeve_key = os.environ.get("DREEVE_API_KEY", "").strip()
 
+    dreeve_zone: ZoneInfo | None = None
+    if dreeve_url and dreeve_key:
+        try:
+            dreeve_zone = load_dreeve_zone()
+        except SyncError as exc:
+            log_err(str(exc))
+            return 1
+        log_info(f"Using Dreeve timezone: {dreeve_zone.key}")
+
     while not STOP:
         try:
             sync_once(
@@ -665,6 +752,7 @@ def main() -> int:
                 metadata_max_attempts=metadata_max_attempts,
                 dreeve_url=dreeve_url,
                 dreeve_key=dreeve_key,
+                dreeve_zone=dreeve_zone,
             )
         except SyncError as exc:
             log_err(str(exc))
@@ -687,4 +775,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
